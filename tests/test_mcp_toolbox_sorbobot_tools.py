@@ -16,6 +16,14 @@ PERSON_JDURAND = "test-person-jdurand"
 PERSON_MLEFEVRE = "test-person-mlefevre"
 PERSON_EXTERNAL = "test-person-external"
 
+# Standalone topic T99001 with three documents of Odile Dedupont:
+# dedup-doc-1 (0.8, labels Article + JournalArticle): two contributions, aut and ctb.
+# dedup-doc-2 (0.7, labels Book + Thesis): ths (supervised thesis).
+# dedup-doc-3 (0.6, no subtype label): ctb.
+DEDUP_TOPIC_UID = "https://openalex.org/T99001"
+PERSON_DEDUP = "dedup-person"
+AUTHORSHIP = "aut,ctb"
+
 
 async def _call(toolbox_client, name: str, arguments: dict, toolset: str = "sorbobot"):
     """Invoke a tool of the toolset and decode its rows; the toolbox answers JSON null for no row."""
@@ -59,7 +67,11 @@ async def test_has_topic_links_are_filtered_by_source(toolbox_client):
     assert crisalid[0]["nb_docs"] == 2
     openalex = await _call(toolbox_client, "get-concepts-by-uid", {"uids": DOMAIN_UID, "sources": " openalex ,other"})
     assert openalex[0]["nb_docs"] == 1
-    evidence = await _call(toolbox_client, "list-concept-expert-evidence", {"uids": SUBFIELD_UID, "sources": "openalex"})
+    evidence = await _call(
+        toolbox_client,
+        "list-concept-expert-evidence",
+        {"uids": SUBFIELD_UID, "sources": "openalex", "roles": AUTHORSHIP},
+    )
     assert evidence == []  # test-doc-3 is the only openalex link and has no author
     concepts = await _call(
         toolbox_client, "list-person-research-concepts", {"person_uid": PERSON_MLEFEVRE, "sources": "openalex"}
@@ -115,11 +127,12 @@ async def test_expert_evidence_rows(toolbox_client):
     assert row["publication_date"] == "2020-01-15"
     assert row["topic_uid"] == TOPIC_UID
     assert row["similarity"] == pytest.approx(0.85)
+    assert row["doc_type"] == "JournalArticle"
 
 
 @pytest.mark.asyncio
 async def test_expert_evidence_reaches_descendants_and_applies_the_threshold(toolbox_client):
-    rows = await _call(toolbox_client, "list-concept-expert-evidence", {"uids": SUBFIELD_UID})
+    rows = await _call(toolbox_client, "list-concept-expert-evidence", {"uids": SUBFIELD_UID, "roles": "aut,ths"})
     # test-doc-3 is left out: its only internal contributor presided the jury.
     assert {(row["person_uid"], row["doc_uid"]) for row in rows} == {
         (PERSON_JDURAND, "test-doc-1"),
@@ -127,7 +140,9 @@ async def test_expert_evidence_reaches_descendants_and_applies_the_threshold(too
         (PERSON_MLEFEVRE, "test-doc-2"),
     }
     strict = await _call(
-        toolbox_client, "list-concept-expert-evidence", {"uids": SUBFIELD_UID, "similarity_threshold": 0.8}
+        toolbox_client,
+        "list-concept-expert-evidence",
+        {"uids": SUBFIELD_UID, "similarity_threshold": 0.8, "roles": "aut,ths"},
     )
     assert {row["doc_uid"] for row in strict} == {"test-doc-1"}
 
@@ -140,7 +155,17 @@ async def test_publication_counts_cover_every_domain(toolbox_client):
         {"person_uids": f"{PERSON_JDURAND},{PERSON_MLEFEVRE},{PERSON_EXTERNAL}"},
     )
     counts = {row["person_uid"]: row["nb_publications_total"] for row in rows}
-    assert counts == {PERSON_JDURAND: 1, PERSON_MLEFEVRE: 2}
+    assert counts == {PERSON_JDURAND: 2, PERSON_MLEFEVRE: 2}  # every role: the jury presidency counts
+
+    authored = await _call(
+        toolbox_client,
+        "get-person-publication-counts",
+        {"person_uids": f"{PERSON_JDURAND},{PERSON_MLEFEVRE}", "roles": AUTHORSHIP},
+    )
+    assert {row["person_uid"]: row["nb_publications_total"] for row in authored} == {
+        PERSON_JDURAND: 1,
+        PERSON_MLEFEVRE: 1,
+    }
 
 
 # ── people ──────────────────────────────────────────────────────────
@@ -158,7 +183,9 @@ async def test_person_research_concepts(toolbox_client):
 
 @pytest.mark.asyncio
 async def test_person_research_concepts_filters(toolbox_client):
-    jury_excluded = await _call(toolbox_client, "list-person-research-concepts", {"person_uid": PERSON_JDURAND})
+    jury_excluded = await _call(
+        toolbox_client, "list-person-research-concepts", {"person_uid": PERSON_JDURAND, "roles": AUTHORSHIP}
+    )
     strict = await _call(
         toolbox_client,
         "list-person-research-concepts",
@@ -187,6 +214,7 @@ async def test_person_top_documents_strongest_link_first(toolbox_client):
     assert rows[1]["title"] == "Neural Topic Models for Scientific Corpora"
     assert rows[1]["publication_date"] == "2023"
     assert rows[1]["roles"] == ["aut"]
+    assert rows[1]["doc_type"] == "JournalArticle"
 
 
 @pytest.mark.asyncio
@@ -206,12 +234,90 @@ async def test_person_top_documents_filters(toolbox_client):
         toolbox_client, "list-person-top-documents", {"person_uid": PERSON_MLEFEVRE, "concept_uids": SIBLING_TOPIC_UID}
     )
     jury_excluded = await _call(
-        toolbox_client, "list-person-top-documents", {"person_uid": PERSON_JDURAND, "concept_uids": SIBLING_TOPIC_UID}
+        toolbox_client,
+        "list-person-top-documents",
+        {"person_uid": PERSON_JDURAND, "concept_uids": SIBLING_TOPIC_UID, "roles": AUTHORSHIP},
     )
     assert [row["doc_uid"] for row in limited] == ["test-doc-1"]
     assert [row["doc_uid"] for row in strict] == ["test-doc-1"]
     assert [row["doc_uid"] for row in only_sibling] == ["test-doc-2"]
     assert jury_excluded == []
+
+
+# ── roles, deduplication, doc_type ──────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_roles_filter_the_expert_evidence(toolbox_client):
+    every_role = await _call(toolbox_client, "list-concept-expert-evidence", {"uids": DEDUP_TOPIC_UID})
+    authored = await _call(toolbox_client, "list-concept-expert-evidence", {"uids": DEDUP_TOPIC_UID, "roles": AUTHORSHIP})
+    thesis = await _call(toolbox_client, "list-concept-expert-evidence", {"uids": DEDUP_TOPIC_UID, "roles": " THS "})
+    # One row per (person, document, topic), even with two contributions of the same person on dedup-doc-1.
+    assert [row["doc_uid"] for row in every_role] == ["dedup-doc-1", "dedup-doc-2", "dedup-doc-3"]
+    assert [row["doc_uid"] for row in authored] == ["dedup-doc-1", "dedup-doc-3"]
+    assert [row["doc_uid"] for row in thesis] == ["dedup-doc-2"]
+
+
+@pytest.mark.asyncio
+async def test_doc_type_is_the_most_specific_label(toolbox_client):
+    rows = await _call(toolbox_client, "list-concept-expert-evidence", {"uids": DEDUP_TOPIC_UID})
+    assert {row["doc_uid"]: row["doc_type"] for row in rows} == {
+        "dedup-doc-1": "JournalArticle",  # before Article
+        "dedup-doc-2": "Thesis",  # before Book
+        "dedup-doc-3": "Document",  # no known label
+    }
+
+
+@pytest.mark.asyncio
+async def test_publication_counts_count_each_document_once(toolbox_client):
+    async def total(roles: str | None) -> int:
+        arguments = {"person_uids": PERSON_DEDUP} | ({} if roles is None else {"roles": roles})
+        rows = await _call(toolbox_client, "get-person-publication-counts", arguments)
+        return rows[0]["nb_publications_total"]
+
+    assert await total(None) == 3
+    assert await total(AUTHORSHIP) == 2  # dedup-doc-1 once despite its aut and ctb contributions
+    assert await total("aut") == 1
+    assert await total("ths") == 1
+
+
+@pytest.mark.asyncio
+async def test_research_concepts_count_each_document_once(toolbox_client):
+    async def count(roles: str | None) -> int:
+        arguments = {"person_uid": PERSON_DEDUP} | ({} if roles is None else {"roles": roles})
+        rows = await _call(toolbox_client, "list-person-research-concepts", arguments)
+        return {row["domain_uid"]: row["nb_publications"] for row in rows}[DEDUP_TOPIC_UID]
+
+    assert await count(None) == 3
+    assert await count(AUTHORSHIP) == 2
+    assert await count("ths") == 1
+
+
+@pytest.mark.asyncio
+async def test_top_documents_merge_the_roles_of_a_document(toolbox_client):
+    rows = await _call(
+        toolbox_client, "list-person-top-documents", {"person_uid": PERSON_DEDUP, "concept_uids": DEDUP_TOPIC_UID}
+    )
+    assert [(row["doc_uid"], row["roles"], row["doc_type"]) for row in rows] == [
+        ("dedup-doc-1", ["aut", "ctb"], "JournalArticle"),
+        ("dedup-doc-2", ["ths"], "Thesis"),
+        ("dedup-doc-3", ["ctb"], "Document"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_top_documents_return_only_the_requested_roles(toolbox_client):
+    async def documents(roles: str) -> list[tuple[str, list[str]]]:
+        rows = await _call(
+            toolbox_client,
+            "list-person-top-documents",
+            {"person_uid": PERSON_DEDUP, "concept_uids": DEDUP_TOPIC_UID, "roles": roles},
+        )
+        return [(row["doc_uid"], row["roles"]) for row in rows]
+
+    assert await documents("aut") == [("dedup-doc-1", ["aut"])]
+    assert await documents("ctb,ths") == [("dedup-doc-1", ["ctb"]), ("dedup-doc-2", ["ths"]), ("dedup-doc-3", ["ctb"])]
+    assert await documents("spk") == []
 
 
 @pytest.mark.asyncio
