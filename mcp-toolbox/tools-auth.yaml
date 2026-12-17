@@ -1337,3 +1337,4 @@ tools:
   - search-person-by-name
   - get-current-person
   - publications-by-theme
+  - get-publication

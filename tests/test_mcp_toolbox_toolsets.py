@@ -57,4 +57,5 @@ async def test_sorbobot_toolset_tools(toolbox_client):
         "search-person-by-name",
         "get-current-person",
         "publications-by-theme",
+        "get-publication",
     }
