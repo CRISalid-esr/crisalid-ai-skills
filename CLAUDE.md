@@ -24,7 +24,7 @@ MCP Toolbox tools and sample clients for the CRISalid institutional knowledge gr
 |---|---|
 | `crisalid-restricted` | curated tools: `get-crisalid-schema`, `get-current-person`, `search-person-by-name`, `list-person-publications`, `get-person-memberships`, concept/expertise tools… (see the `kind: toolset` documents) |
 | `crisalid-unrestricted` | above + `execute-cypher-readonly` |
-| `sorbobot` | concept/expertise tools + `search-person-by-name` + `get-current-person` |
+| `sorbobot` | concept/expertise tools + `search-person-by-name` + `get-current-person` + `publications-by-theme` |
 
 ## Authentication
 

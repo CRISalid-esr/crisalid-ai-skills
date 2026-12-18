@@ -836,9 +836,9 @@ type: neo4j-cypher
 source: crisalid-neo4j
 description: |
   List the research Concept nodes (OpenAlex taxonomy) most associated with an
-  internal person's publications (via HAS_TOPIC), ranked by number of
-  publications. Only authorship contributions count (aut, ths and spk relator
-  roles).
+  internal person's publications (via HAS_TOPIC), ranked by number of distinct
+  documents. Only the contributions holding one of `roles` count (every role
+  when empty).
 parameters:
   - name: person_uid
     type: string
@@ -862,18 +862,24 @@ parameters:
     type: integer
     description: Maximum number of concepts to return, ranked by publication count
     default: 10
+  - name: roles
+    type: string
+    description: >-
+      Comma-separated allow-list of role codes (LoC relators, e.g. "aut,ctb");
+      empty keeps every role. ctb is the fallback recorded when the source does
+      not say which role the person held: use "aut,ctb" to count what a person
+      wrote, and add "ths" (thesis advisor) or "spk" (speaker) to count
+      supervised theses or talks.
+    default: ""
 statement: |
+  WITH [r IN split($roles, ',') WHERE trim(r) <> '' | toLower(split(trim(r), '/')[-1])] AS allowed_roles
   MATCH (p:Person {uid: $person_uid, external: false})
   MATCH (p)-[:HAS_CONTRIBUTION]->(contrib:Contribution)<-[:HAS_CONTRIBUTION]-(doc:Document)
-  WHERE ANY(role IN contrib.roles WHERE role IN [
-    'http://id.loc.gov/vocabulary/relators/aut',
-    'http://id.loc.gov/vocabulary/relators/ths',
-    'http://id.loc.gov/vocabulary/relators/spk'
-  ])
+  WHERE (size(allowed_roles) = 0 OR ANY(role IN contrib.roles WHERE split(role, '/')[-1] IN allowed_roles))
   MATCH (doc)-[link:HAS_TOPIC]->(concept:Concept)
   WHERE link.score >= $similarity_threshold
     AND ($sources = '' OR coalesce(link.source, '') IN [s IN split($sources, ',') | trim(s)])
-  WITH p, concept, count(doc) AS nb_publications
+  WITH p, concept, count(DISTINCT doc) AS nb_publications
   WITH p, concept, nb_publications,
        [lbl IN labels(concept) WHERE lbl IN ['Domain', 'Field', 'SubField', 'Topic']][0] AS domain_type
   WHERE CASE domain_type
@@ -892,7 +898,6 @@ statement: |
          domain_type,
          nb_publications
   ORDER BY nb_publications DESC, domain_uid ASC
-
 ---
 
 kind: tool
@@ -902,7 +907,11 @@ source: crisalid-neo4j
 description: |
   List an internal person's publications on the given Concept nodes, the most
   strongly linked first: documents are ranked by their best HAS_TOPIC
-  similarity towards those concepts, then by publication date.
+  similarity towards those concepts, then by publication date. One row per
+  document: `roles` merges the person's roles on it (short LoC codes), limited
+  to the requested `roles`; `doc_type` is the most specific document label
+  (Thesis, JournalArticle, ConferenceArticle, BookChapter, Proceedings, Book,
+  Article, or Document when none applies).
 parameters:
   - name: person_uid
     type: string
@@ -922,35 +931,46 @@ parameters:
     type: integer
     description: Maximum number of documents to return
     default: 5
+  - name: roles
+    type: string
+    description: >-
+      Comma-separated allow-list of role codes (LoC relators, e.g. "aut,ctb");
+      empty keeps every role. ctb is the fallback recorded when the source does
+      not say which role the person held: use "aut,ctb" to count what a person
+      wrote, and add "ths" (thesis advisor) or "spk" (speaker) to count
+      supervised theses or talks.
+    default: ""
 statement: |
+  WITH [r IN split($roles, ',') WHERE trim(r) <> '' | toLower(split(trim(r), '/')[-1])] AS allowed_roles
   MATCH (p:Person {uid: $person_uid, external: false})
   MATCH (p)-[:HAS_CONTRIBUTION]->(contrib:Contribution)<-[:HAS_CONTRIBUTION]-(doc:Document)
-  WHERE ANY(role IN contrib.roles WHERE role IN [
-    'http://id.loc.gov/vocabulary/relators/aut',
-    'http://id.loc.gov/vocabulary/relators/ths',
-    'http://id.loc.gov/vocabulary/relators/spk'
-  ])
+  WHERE (size(allowed_roles) = 0 OR ANY(role IN contrib.roles WHERE split(role, '/')[-1] IN allowed_roles))
+  WITH doc, allowed_roles,
+       collect(DISTINCT contrib) AS contribs
   MATCH (doc)-[link:HAS_TOPIC]->(concept:Concept)
   WHERE concept.uid IN [raw_uid IN split($concept_uids, ',') | trim(raw_uid)]
     AND link.score >= $similarity_threshold
     AND ($sources = '' OR coalesce(link.source, '') IN [s IN split($sources, ',') | trim(s)])
-  WITH doc, contrib, collect(concept.uid) AS concept_uids, max(link.score) AS best_similarity
+  WITH doc, allowed_roles, contribs, collect(DISTINCT concept.uid) AS concept_uids, max(link.score) AS best_similarity
   ORDER BY best_similarity DESC, doc.publication_date DESC, doc.uid ASC
   LIMIT $limit
   OPTIONAL MATCH (doc)-[:HAS_TITLE]->(title:Literal)
-  WITH doc, contrib, concept_uids, best_similarity, head(collect(title.value)) AS title
+  WITH doc, allowed_roles, contribs, concept_uids, best_similarity, head(collect(title.value)) AS title
+  UNWIND contribs AS contrib
+  UNWIND CASE WHEN size(coalesce(contrib.roles, [])) = 0 THEN [null] ELSE contrib.roles END AS role
+  WITH doc, allowed_roles, concept_uids, best_similarity, title, split(role, '/')[-1] AS code
+  WHERE size(allowed_roles) = 0 OR code IN allowed_roles
+  WITH doc, concept_uids, best_similarity, title, code
+  ORDER BY code
+  WITH doc, concept_uids, best_similarity, title, collect(DISTINCT code) AS codes
   RETURN doc.uid AS doc_uid,
          title,
          doc.publication_date AS publication_date,
+         coalesce(head([lbl IN ['Thesis', 'JournalArticle', 'ConferenceArticle', 'BookChapter', 'Proceedings', 'Book', 'Article'] WHERE lbl IN labels(doc)]), 'Document') AS doc_type,
          concept_uids,
          best_similarity,
-         [role IN contrib.roles WHERE role IN [
-    'http://id.loc.gov/vocabulary/relators/aut',
-    'http://id.loc.gov/vocabulary/relators/ths',
-    'http://id.loc.gov/vocabulary/relators/spk'
-  ] | split(role, '/')[-1]] AS roles
+         codes AS roles
   ORDER BY best_similarity DESC, publication_date DESC, doc_uid ASC
-
 ---
 
 kind: tool
@@ -1088,7 +1108,10 @@ source: crisalid-neo4j
 description: |
   Return the evidence behind an expert search: one row per (internal person,
   document, topic) for the given Concept uids and their BROADER descendants down
-  to Topic level. Only aut, ths and spk contributions count.
+  to Topic level. Only the contributions holding one of `roles` count (every
+  role when empty). `doc_type` is the most specific document label (Thesis,
+  JournalArticle, ConferenceArticle, BookChapter, Proceedings, Book, Article,
+  or Document when none applies).
 parameters:
   - name: uids
     type: string
@@ -1105,22 +1128,28 @@ parameters:
     type: integer
     description: Maximum number of rows to return, cut in the documented sort order
     default: 20000
+  - name: roles
+    type: string
+    description: >-
+      Comma-separated allow-list of role codes (LoC relators, e.g. "aut,ctb");
+      empty keeps every role. ctb is the fallback recorded when the source does
+      not say which role the person held: use "aut,ctb" to count what a person
+      wrote, and add "ths" (thesis advisor) or "spk" (speaker) to count
+      supervised theses or talks.
+    default: ""
 statement: |
+  WITH [r IN split($roles, ',') WHERE trim(r) <> '' | toLower(split(trim(r), '/')[-1])] AS allowed_roles
   MATCH (queried:Concept)
   WHERE queried.uid IN [raw_uid IN split($uids, ',') | trim(raw_uid)]
   MATCH (queried)<-[:BROADER*0..3]-(topic:Concept)
-  WITH DISTINCT topic
+  WITH DISTINCT topic, allowed_roles
   MATCH (doc:Document)-[link:HAS_TOPIC]->(topic)
   WHERE link.score >= $similarity_threshold
     AND ($sources = '' OR coalesce(link.source, '') IN [s IN split($sources, ',') | trim(s)])
   MATCH (doc)-[:HAS_CONTRIBUTION]->(contrib:Contribution)<-[:HAS_CONTRIBUTION]-(person:Person)
   WHERE person.external = false
     AND person.display_name IS NOT NULL
-    AND ANY(role IN contrib.roles WHERE role IN [
-    'http://id.loc.gov/vocabulary/relators/aut',
-    'http://id.loc.gov/vocabulary/relators/ths',
-    'http://id.loc.gov/vocabulary/relators/spk'
-  ])
+    AND (size(allowed_roles) = 0 OR ANY(role IN contrib.roles WHERE split(role, '/')[-1] IN allowed_roles))
   OPTIONAL MATCH (doc)-[:HAS_TITLE]->(title:Literal)
   WITH person, doc, topic, link.score AS similarity, head(collect(title.value)) AS doc_title
   RETURN person.uid AS person_uid,
@@ -1128,11 +1157,11 @@ statement: |
          doc.uid AS doc_uid,
          doc_title,
          doc.publication_date AS publication_date,
+         coalesce(head([lbl IN ['Thesis', 'JournalArticle', 'ConferenceArticle', 'BookChapter', 'Proceedings', 'Book', 'Article'] WHERE lbl IN labels(doc)]), 'Document') AS doc_type,
          topic.uid AS topic_uid,
          similarity
   ORDER BY similarity DESC, doc_uid ASC, topic_uid ASC, person_uid ASC
   LIMIT $limit
-
 ---
 
 kind: tool
@@ -1140,23 +1169,29 @@ name: get-person-publication-counts
 type: neo4j-cypher
 source: crisalid-neo4j
 description: |
-  Return each given internal person's TOTAL publication count, every research
-  domain included.
+  Return each given internal person's TOTAL number of distinct documents, every
+  research domain included. Only the contributions holding one of `roles` count
+  (every role when empty).
 parameters:
   - name: person_uids
     type: string
     description: Comma-separated list of Person.uid values
+  - name: roles
+    type: string
+    description: >-
+      Comma-separated allow-list of role codes (LoC relators, e.g. "aut,ctb");
+      empty keeps every role. ctb is the fallback recorded when the source does
+      not say which role the person held: use "aut,ctb" to count what a person
+      wrote, and add "ths" (thesis advisor) or "spk" (speaker) to count
+      supervised theses or talks.
+    default: ""
 statement: |
+  WITH [r IN split($roles, ',') WHERE trim(r) <> '' | toLower(split(trim(r), '/')[-1])] AS allowed_roles
   MATCH (p:Person)-[:HAS_CONTRIBUTION]->(contrib:Contribution)<-[:HAS_CONTRIBUTION]-(doc:Document)
   WHERE p.uid IN [raw_uid IN split($person_uids, ',') | trim(raw_uid)]
     AND p.external = false
-    AND ANY(role IN contrib.roles WHERE role IN [
-    'http://id.loc.gov/vocabulary/relators/aut',
-    'http://id.loc.gov/vocabulary/relators/ths',
-    'http://id.loc.gov/vocabulary/relators/spk'
-  ])
-  RETURN p.uid AS person_uid, count(doc) AS nb_publications_total
-
+    AND (size(allowed_roles) = 0 OR ANY(role IN contrib.roles WHERE split(role, '/')[-1] IN allowed_roles))
+  RETURN p.uid AS person_uid, count(DISTINCT doc) AS nb_publications_total
 ---
 
 # Restricted toolset: curated domain tools only, no raw Cypher access.
@@ -1241,3 +1276,5 @@ tools:
   - list-document-summaries
   - search-person-by-name
   - get-current-person
+  - publications-by-theme
+  - get-publication

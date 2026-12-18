@@ -56,4 +56,6 @@ async def test_sorbobot_toolset_tools(toolbox_client):
     assert names == (_CONCEPT_TOOLS - {"list-concept-experts"}) | {
         "search-person-by-name",
         "get-current-person",
+        "publications-by-theme",
+        "get-publication",
     }

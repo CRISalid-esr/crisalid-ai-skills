@@ -426,3 +426,39 @@ MATCH (p:Person {uid: 'roles-person-external'}), (c:Contribution {uid: 'roles-co
 CREATE (:Contribution {uid: 'roles-contrib-6', roles: ['http://id.loc.gov/vocabulary/relators/ths']});
 MATCH (d:Document {uid: 'roles-doc-2'}), (c:Contribution {uid: 'roles-contrib-6'}) MERGE (d)-[:HAS_CONTRIBUTION]->(c);
 MATCH (p:Person {uid: 'roles-person-advisor'}), (c:Contribution {uid: 'roles-contrib-6'}) MERGE (p)-[:HAS_CONTRIBUTION]->(c);
+
+// --- Sorbobot roles, deduplication and doc_type: a standalone topic with three documents of Odile Dedupont ---
+CREATE (:Concept:Topic {uid: 'https://openalex.org/T99001', uri: 'https://openalex.org/T99001'});
+CREATE (:Literal {value: 'Scholarly Document Typing', language: 'en', type: 'concept_pref_label'});
+MATCH (c:Concept {uid: 'https://openalex.org/T99001'}), (l:Literal {value: 'Scholarly Document Typing', type: 'concept_pref_label'}) MERGE (c)-[:HAS_PREF_LABEL]->(l);
+CREATE (:Person {uid: 'dedup-person', display_name: 'Odile Dedupont', display_name_variants: [], external: false});
+
+// dedup-doc-1: two contributions of the same person (aut, then ctb), JournalArticle and Article labels
+CREATE (:Document:Article:JournalArticle {uid: 'dedup-doc-1', document_type: 'JournalArticle', publication_date: '2019'});
+CREATE (:Literal {language: 'en', value: 'Typing Scholarly Documents Twice', type: 'document_title'});
+MATCH (d:Document {uid: 'dedup-doc-1'}), (t:Literal {value: 'Typing Scholarly Documents Twice'}) MERGE (d)-[:HAS_TITLE]->(t);
+CREATE (:Contribution {uid: 'dedup-contrib-1', roles: ['http://id.loc.gov/vocabulary/relators/aut']});
+MATCH (d:Document {uid: 'dedup-doc-1'}), (c:Contribution {uid: 'dedup-contrib-1'}) MERGE (d)-[:HAS_CONTRIBUTION]->(c);
+MATCH (p:Person {uid: 'dedup-person'}), (c:Contribution {uid: 'dedup-contrib-1'}) MERGE (p)-[:HAS_CONTRIBUTION]->(c);
+CREATE (:Contribution {uid: 'dedup-contrib-2', roles: ['http://id.loc.gov/vocabulary/relators/ctb']});
+MATCH (d:Document {uid: 'dedup-doc-1'}), (c:Contribution {uid: 'dedup-contrib-2'}) MERGE (d)-[:HAS_CONTRIBUTION]->(c);
+MATCH (p:Person {uid: 'dedup-person'}), (c:Contribution {uid: 'dedup-contrib-2'}) MERGE (p)-[:HAS_CONTRIBUTION]->(c);
+MATCH (d:Document {uid: 'dedup-doc-1'}), (t:Concept {uid: 'https://openalex.org/T99001'}) MERGE (d)-[:HAS_TOPIC {score: 0.8, source: 'crisalid'}]->(t);
+
+// dedup-doc-2: a supervised thesis (ths) with Thesis and Book labels
+CREATE (:Document:Book:Thesis {uid: 'dedup-doc-2', document_type: 'Thesis', publication_date: '2021'});
+CREATE (:Literal {language: 'en', value: 'A Supervised Thesis on Document Types', type: 'document_title'});
+MATCH (d:Document {uid: 'dedup-doc-2'}), (t:Literal {value: 'A Supervised Thesis on Document Types'}) MERGE (d)-[:HAS_TITLE]->(t);
+CREATE (:Contribution {uid: 'dedup-contrib-3', roles: ['http://id.loc.gov/vocabulary/relators/ths']});
+MATCH (d:Document {uid: 'dedup-doc-2'}), (c:Contribution {uid: 'dedup-contrib-3'}) MERGE (d)-[:HAS_CONTRIBUTION]->(c);
+MATCH (p:Person {uid: 'dedup-person'}), (c:Contribution {uid: 'dedup-contrib-3'}) MERGE (p)-[:HAS_CONTRIBUTION]->(c);
+MATCH (d:Document {uid: 'dedup-doc-2'}), (t:Concept {uid: 'https://openalex.org/T99001'}) MERGE (d)-[:HAS_TOPIC {score: 0.7, source: 'crisalid'}]->(t);
+
+// dedup-doc-3: a plain Document, role unspecified (ctb)
+CREATE (:Document {uid: 'dedup-doc-3', publication_date: '2022'});
+CREATE (:Literal {language: 'en', value: 'An Untyped Document', type: 'document_title'});
+MATCH (d:Document {uid: 'dedup-doc-3'}), (t:Literal {value: 'An Untyped Document'}) MERGE (d)-[:HAS_TITLE]->(t);
+CREATE (:Contribution {uid: 'dedup-contrib-4', roles: ['http://id.loc.gov/vocabulary/relators/ctb']});
+MATCH (d:Document {uid: 'dedup-doc-3'}), (c:Contribution {uid: 'dedup-contrib-4'}) MERGE (d)-[:HAS_CONTRIBUTION]->(c);
+MATCH (p:Person {uid: 'dedup-person'}), (c:Contribution {uid: 'dedup-contrib-4'}) MERGE (p)-[:HAS_CONTRIBUTION]->(c);
+MATCH (d:Document {uid: 'dedup-doc-3'}), (t:Concept {uid: 'https://openalex.org/T99001'}) MERGE (d)-[:HAS_TOPIC {score: 0.6, source: 'crisalid'}]->(t);
