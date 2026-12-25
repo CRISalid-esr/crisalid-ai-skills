@@ -55,6 +55,21 @@ Add `--ui` to also launch a web interface for browsing and manually invoking too
 # UI available at http://127.0.0.1:5000/ui
 ```
 
+### Update the graph schema
+
+`get-crisalid-schema` serves a static dump of the graph structure, not a live introspection: the built-in `neo4j-schema`
+tool reports a single pair of endpoints per relationship type, which hides e.g. `(:Document)-[:HAS_TITLE]->(:Literal)`.
+
+After a change in the graph model, regenerate the dump against a fully populated graph (read-only, requires `jq` and the
+toolbox binary), then commit the result:
+
+```bash
+cd mcp-toolbox
+./update-schema.sh       # reads NEO4J_* from the environment, or from .env
+```
+
+It rewrites `schema.md` and the generated block of `tools.yaml` and `tools-auth.yaml`. Do not edit these by hand.
+
 ### Run with Docker
 
 A `Dockerfile` is provided in `mcp-toolbox/`. It downloads the official toolbox binary and runs the authenticated configuration (`tools-auth.yaml`).
