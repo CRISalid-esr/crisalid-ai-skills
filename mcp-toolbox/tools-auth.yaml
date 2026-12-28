@@ -1393,6 +1393,686 @@ statement: |
   RETURN p.uid AS person_uid, count(DISTINCT doc) AS nb_publications_total
 ---
 
+kind: tool
+name: search-projects-by-name
+type: neo4j-cypher
+source: crisalid-neo4j
+authRequired:
+  - crisalid-keycloak
+description: |
+  Search research projects by acronym or name (case-insensitive substring).
+  Exact acronym matches come first, then partial acronym matches, then name
+  matches. A match on a work package or task returns the project it belongs to.
+  Returns `total`, the number of matching projects, and `projects`, at most
+  `limit` of them, each with uid, acronym, names, status, dates and access.
+  Several projects may share an acronym. Use get-project for the details.
+  Each project has an `access` value for the signed-in user: with `full`, all its
+  data is shown; with `public`, some of its data may not be shown.
+parameters:
+  - name: name
+    type: string
+    description: Acronym or part of the name of the project
+  - name: status
+    type: string
+    description: 'Keep only the projects with this status: in_preparation, awaiting_start, ongoing, completed or aborted. Empty keeps every status'
+    default: ""
+  - name: limit
+    type: integer
+    description: Maximum number of projects to return
+    default: 10
+  - name: username
+    type: string
+    description: Username of the signed-in person, as the preferred_username claim carries it
+    authServices:
+      - name: crisalid-keycloak
+        field: preferred_username
+statement: |
+  // >>> project access: identical in every project tool, see tests/test_project_access_block.py
+  CALL {
+    OPTIONAL MATCH (me:Person)-[:HAS_IDENTIFIER]->(id:AgentIdentifier {type: 'local'})
+    WHERE id.value IN [split($username, '@')[0], $username]
+    WITH collect(DISTINCT me) AS mes
+    CALL (mes) {
+      UNWIND mes AS me
+      MATCH (me)-[:HAS_RESPONSIBILITY]->(r:Responsibility)-[:HAS_TARGET]->(target:OrganizationUnit)
+      WHERE (r.start_date IS NULL OR r.start_date <= date())
+        AND (r.end_date IS NULL OR date() <= r.end_date)
+      MATCH (unit:OrganizationUnit)-[:PART_OF|MEMBER_OF*0..]->(target)
+      RETURN collect(DISTINCT unit) AS units
+    }
+    CALL (mes, units) {
+      UNWIND mes AS agent RETURN agent
+      UNION
+      UNWIND units AS agent RETURN agent
+      UNION
+      UNWIND units AS unit MATCH (agent:Person)-[:MEMBER_OF|EMPLOYED_AT]->(unit) RETURN agent
+    }
+    MATCH (agent)-[:HAS_CONTRIBUTION]->(:ProjectContribution)-[:HAS_TARGET]->(:Project)-[:IS_PART_OF*0..]->(root:Project)
+    WHERE NOT (root)-[:IS_PART_OF]->()
+    RETURN collect(DISTINCT root) AS privileged_projects
+  }
+  WITH privileged_projects,
+       ['awaiting_start', 'ongoing', 'completed'] AS public_project_statuses,
+       ['granted', 'ongoing', 'completed'] AS public_funding_statuses
+  // <<< project access
+  MATCH (n:Project)-[:IS_PART_OF*0..]->(p:Project)
+  WHERE NOT (p)-[:IS_PART_OF]->()
+  WITH *, p IN privileged_projects AS full
+  WHERE (full OR p.status IN public_project_statuses)
+    AND ($status = '' OR p.status = $status)
+  WITH p, full, toLower(trim($name)) AS text, toLower(n.acronym) AS acronym,
+       COLLECT { MATCH (n)-[:HAS_NAME]->(l:Literal) RETURN toLower(l.value) } AS n_names
+  WITH p, full, CASE
+         WHEN acronym = text THEN 1
+         WHEN acronym CONTAINS text THEN 2
+         WHEN any(value IN n_names WHERE value CONTAINS text) THEN 3
+       END AS rank
+  WHERE rank IS NOT NULL
+  WITH p, full, min(rank) AS rank
+  ORDER BY rank, toLower(p.acronym), p.uid
+  WITH collect({
+         uid: p.uid,
+         acronym: p.acronym,
+         names: COLLECT { MATCH (p)-[:HAS_NAME]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value },
+         status: p.status,
+         start_date: toString(p.start_date),
+         end_date: toString(p.end_date),
+         access: CASE WHEN full THEN 'full' ELSE 'public' END
+       }) AS projects
+  RETURN size(projects) AS total, projects[0..$limit] AS projects
+
+---
+
+kind: tool
+name: projects-by-theme
+type: neo4j-cypher
+source: crisalid-neo4j
+authRequired:
+  - crisalid-keycloak
+description: |
+  Return the research projects whose names and descriptions are closest to a
+  theme, using semantic similarity, best match first.
+  Returns `total`, the number of matching projects, and `projects`, at most
+  `limit` of them, each with uid, acronym, names, status, dates and access
+  and `score`. Every project is compared with the theme, so `total` does not tell
+  how many projects are relevant: judge from the scores and the names.
+  Each project has an `access` value for the signed-in user: with `full`, all its
+  data is shown; with `public`, some of its data may not be shown.
+parameters:
+  - name: semantic_theme
+    type: string
+    description: The theme to search for, as a natural language string (e.g. "conservation of medieval paintings")
+  - name: semantic_theme_vector
+    type: array
+    description: Embedding vector for theme (1024 floats, bge-m3 model)
+    items:
+      name: component
+      type: float
+      description: Vector component
+    default: []
+  - name: status
+    type: string
+    description: 'Keep only the projects with this status: in_preparation, awaiting_start, ongoing, completed or aborted. Empty keeps every status'
+    default: ""
+  - name: limit
+    type: integer
+    description: Maximum number of projects to return
+    default: 10
+  - name: username
+    type: string
+    description: Username of the signed-in person, as the preferred_username claim carries it
+    authServices:
+      - name: crisalid-keycloak
+        field: preferred_username
+statement: |
+  // >>> project access: identical in every project tool, see tests/test_project_access_block.py
+  CALL {
+    OPTIONAL MATCH (me:Person)-[:HAS_IDENTIFIER]->(id:AgentIdentifier {type: 'local'})
+    WHERE id.value IN [split($username, '@')[0], $username]
+    WITH collect(DISTINCT me) AS mes
+    CALL (mes) {
+      UNWIND mes AS me
+      MATCH (me)-[:HAS_RESPONSIBILITY]->(r:Responsibility)-[:HAS_TARGET]->(target:OrganizationUnit)
+      WHERE (r.start_date IS NULL OR r.start_date <= date())
+        AND (r.end_date IS NULL OR date() <= r.end_date)
+      MATCH (unit:OrganizationUnit)-[:PART_OF|MEMBER_OF*0..]->(target)
+      RETURN collect(DISTINCT unit) AS units
+    }
+    CALL (mes, units) {
+      UNWIND mes AS agent RETURN agent
+      UNION
+      UNWIND units AS agent RETURN agent
+      UNION
+      UNWIND units AS unit MATCH (agent:Person)-[:MEMBER_OF|EMPLOYED_AT]->(unit) RETURN agent
+    }
+    MATCH (agent)-[:HAS_CONTRIBUTION]->(:ProjectContribution)-[:HAS_TARGET]->(:Project)-[:IS_PART_OF*0..]->(root:Project)
+    WHERE NOT (root)-[:IS_PART_OF]->()
+    RETURN collect(DISTINCT root) AS privileged_projects
+  }
+  WITH privileged_projects,
+       ['awaiting_start', 'ongoing', 'completed'] AS public_project_statuses,
+       ['granted', 'ongoing', 'completed'] AS public_funding_statuses
+  // <<< project access
+  MATCH (n:Project)-[:IS_PART_OF*0..]->(p:Project)
+  WHERE NOT (p)-[:IS_PART_OF]->()
+  WITH *, p IN privileged_projects AS full
+  WHERE (full OR p.status IN public_project_statuses)
+    AND ($status = '' OR p.status = $status)
+  MATCH (n)-[r:HAS_NAME|HAS_DESCRIPTION]->(text:Embeddable)
+  WHERE text.embedding_status = 'success'
+    AND (full OR type(r) = 'HAS_NAME' OR r.type = 'public')
+  WITH p, full, max(vector.similarity.cosine(text.embedding, $semantic_theme_vector)) AS score
+  ORDER BY score DESC, p.uid
+  WITH collect({
+         uid: p.uid,
+         acronym: p.acronym,
+         names: COLLECT { MATCH (p)-[:HAS_NAME]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value },
+         status: p.status,
+         start_date: toString(p.start_date),
+         end_date: toString(p.end_date),
+         access: CASE WHEN full THEN 'full' ELSE 'public' END,
+         score: score
+       }) AS projects
+  RETURN size(projects) AS total, projects[0..$limit] AS projects
+
+---
+
+kind: tool
+name: get-project
+type: neo4j-cypher
+source: crisalid-neo4j
+authRequired:
+  - crisalid-keycloak
+description: |
+  Return the details of a research project from its uid, or from the uid of one
+  of its work packages or tasks: acronym, names, status, dates, descriptions
+  (with their kind), participants (people, internal structures and external
+  organizations, with their roles), fundings with their providers, and parts
+  (work packages and tasks).
+  Each project has an `access` value for the signed-in user: with `full`, all its
+  data is shown; with `public`, some of its data may not be shown.
+  With full access, fundings also have their amount (null when unknown),
+  currency, identifiers and application, with its applicants and addressees.
+  Returns an empty result when no project is found.
+parameters:
+  - name: uid
+    type: string
+    description: Unique identifier of the project, or of one of its parts (Project.uid)
+  - name: username
+    type: string
+    description: Username of the signed-in person, as the preferred_username claim carries it
+    authServices:
+      - name: crisalid-keycloak
+        field: preferred_username
+statement: |
+  // >>> project access: identical in every project tool, see tests/test_project_access_block.py
+  CALL {
+    OPTIONAL MATCH (me:Person)-[:HAS_IDENTIFIER]->(id:AgentIdentifier {type: 'local'})
+    WHERE id.value IN [split($username, '@')[0], $username]
+    WITH collect(DISTINCT me) AS mes
+    CALL (mes) {
+      UNWIND mes AS me
+      MATCH (me)-[:HAS_RESPONSIBILITY]->(r:Responsibility)-[:HAS_TARGET]->(target:OrganizationUnit)
+      WHERE (r.start_date IS NULL OR r.start_date <= date())
+        AND (r.end_date IS NULL OR date() <= r.end_date)
+      MATCH (unit:OrganizationUnit)-[:PART_OF|MEMBER_OF*0..]->(target)
+      RETURN collect(DISTINCT unit) AS units
+    }
+    CALL (mes, units) {
+      UNWIND mes AS agent RETURN agent
+      UNION
+      UNWIND units AS agent RETURN agent
+      UNION
+      UNWIND units AS unit MATCH (agent:Person)-[:MEMBER_OF|EMPLOYED_AT]->(unit) RETURN agent
+    }
+    MATCH (agent)-[:HAS_CONTRIBUTION]->(:ProjectContribution)-[:HAS_TARGET]->(:Project)-[:IS_PART_OF*0..]->(root:Project)
+    WHERE NOT (root)-[:IS_PART_OF]->()
+    RETURN collect(DISTINCT root) AS privileged_projects
+  }
+  WITH privileged_projects,
+       ['awaiting_start', 'ongoing', 'completed'] AS public_project_statuses,
+       ['granted', 'ongoing', 'completed'] AS public_funding_statuses
+  // <<< project access
+  MATCH (:Project {uid: $uid})-[:IS_PART_OF*0..]->(p:Project)
+  WHERE NOT (p)-[:IS_PART_OF]->()
+  WITH DISTINCT p, p IN privileged_projects AS full, public_project_statuses, public_funding_statuses
+  WHERE full OR p.status IN public_project_statuses
+  RETURN p.uid AS uid,
+       p.acronym AS acronym,
+       COLLECT { MATCH (p)-[:HAS_NAME]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value } AS names,
+       p.status AS status,
+       toString(p.start_date) AS start_date,
+       toString(p.end_date) AS end_date,
+       CASE WHEN full THEN 'full' ELSE 'public' END AS access,
+       COLLECT {
+         MATCH (p)-[r:HAS_DESCRIPTION]->(d:TextLiteral)
+         WHERE full OR r.type = 'public'
+         WITH DISTINCT r.type AS kind, d.language AS language, d.value AS value
+         ORDER BY kind, language, value
+         RETURN {kind: kind, language: language, value: value}
+       } AS descriptions,
+       COLLECT {
+         MATCH (agent)-[:HAS_CONTRIBUTION]->(c:ProjectContribution)-[:HAS_TARGET]->(:Project)-[:IS_PART_OF*0..]->(p)
+         WHERE (full
+           OR NOT EXISTS { (c)-[:ASSOCIATED_TO]->(:Funding) }
+           OR EXISTS { MATCH (c)-[:ASSOCIATED_TO]->(f:Funding) WHERE f.status IN public_funding_statuses })
+         WITH agent, collect(DISTINCT c.role) AS roles
+         ORDER BY agent.uid
+         RETURN {
+           uid: agent.uid,
+           kind: CASE
+             WHEN agent:Person THEN 'person'
+             WHEN agent:OrganizationUnit THEN 'internal_structure'
+             ELSE 'external_organization'
+           END,
+           names: CASE
+             WHEN agent:Person THEN [agent.display_name]
+             WHEN agent:OrganizationUnit THEN COLLECT { MATCH (agent)-[:HAS_LONG_LABEL|HAS_SHORT_LABEL]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value }
+             ELSE coalesce(agent.display_names, [])
+           END,
+           roles: roles
+         }
+       } AS participants,
+       COLLECT {
+         MATCH (p)<-[:IS_PART_OF*0..]-(funded:Project)-[:FUNDED_BY]->(f:Funding)
+         WHERE full OR f.status IN public_funding_statuses
+         WITH DISTINCT f
+         ORDER BY f.start_date, f.uid
+         WITH f, {
+           uid: f.uid,
+           status: f.status,
+           start_date: toString(f.start_date),
+           end_date: toString(f.end_date),
+           providers: COLLECT {
+             MATCH (agent)-[r:PROVIDES]->(f)
+             RETURN {uid: agent.uid, names: CASE
+             WHEN agent:Person THEN [agent.display_name]
+             WHEN agent:OrganizationUnit THEN COLLECT { MATCH (agent)-[:HAS_LONG_LABEL|HAS_SHORT_LABEL]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value }
+             ELSE coalesce(agent.display_names, [])
+           END, position: r.position}
+             ORDER BY agent.uid
+           }
+         } AS public_part
+         RETURN CASE WHEN full THEN public_part {
+           .*,
+           amount: CASE WHEN f.monetary_amount_value = 0 THEN null ELSE f.monetary_amount_value END,
+           currency: f.monetary_amount_currency,
+           identifiers: COLLECT {
+             MATCH (f)-[:HAS_IDENTIFIER]->(i:FundingIdentifier)
+             RETURN {type: i.type, value: i.value} ORDER BY i.type, i.value
+           },
+           application: COLLECT {
+             MATCH (application:FundingApplication)-[:REQUESTS]->(f)
+             RETURN {
+               uid: application.uid,
+               status: application.status,
+               applicants: COLLECT {
+                 MATCH (agent)-[r:IS_REQUESTER_IN]->(application)
+                 RETURN {uid: agent.uid, names: CASE
+             WHEN agent:Person THEN [agent.display_name]
+             WHEN agent:OrganizationUnit THEN COLLECT { MATCH (agent)-[:HAS_LONG_LABEL|HAS_SHORT_LABEL]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value }
+             ELSE coalesce(agent.display_names, [])
+           END, position: r.position}
+                 ORDER BY agent.uid
+               },
+               addressees: COLLECT {
+                 MATCH (agent)-[r:IS_ADDRESSEE_OF]->(application)
+                 RETURN {uid: agent.uid, names: CASE
+             WHEN agent:Person THEN [agent.display_name]
+             WHEN agent:OrganizationUnit THEN COLLECT { MATCH (agent)-[:HAS_LONG_LABEL|HAS_SHORT_LABEL]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value }
+             ELSE coalesce(agent.display_names, [])
+           END, position: r.position}
+                 ORDER BY agent.uid
+               }
+             }
+           }[0]
+         } ELSE public_part END
+       } AS fundings,
+       COLLECT {
+         MATCH (part:Project)-[:IS_PART_OF*1..]->(p)
+         WITH DISTINCT part
+         ORDER BY part.code, part.uid
+         RETURN {
+           uid: part.uid,
+           kind: CASE WHEN part:Task THEN 'task' ELSE 'work_package' END,
+           parent_uid: COLLECT { MATCH (part)-[:IS_PART_OF]->(parent:Project) RETURN parent.uid }[0],
+           code: part.code,
+           acronym: part.acronym,
+           names: COLLECT { MATCH (part)-[:HAS_NAME]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value },
+           status: part.status,
+           start_date: toString(part.start_date),
+           end_date: toString(part.end_date),
+           descriptions: COLLECT {
+             MATCH (part)-[r:HAS_DESCRIPTION]->(d:TextLiteral)
+             WHERE full OR r.type = 'public'
+             WITH DISTINCT r.type AS kind, d.language AS language, d.value AS value
+             ORDER BY kind, language, value
+             RETURN {kind: kind, language: language, value: value}
+           }
+         }
+       } AS parts
+
+---
+
+kind: tool
+name: list-person-projects
+type: neo4j-cypher
+source: crisalid-neo4j
+authRequired:
+  - crisalid-keycloak
+description: |
+  List the research projects a person takes part in, most recent first,
+  including through a work package or task. For "my projects", call
+  get-current-person first and pass the returned uid.
+  Returns `total`, the number of matching projects, and `projects`, at most
+  `limit` of them, each with uid, acronym, names, status, dates and access
+  and the `roles` of this person.
+  Each project has an `access` value for the signed-in user: with `full`, all its
+  data is shown; with `public`, some of its data may not be shown.
+parameters:
+  - name: person_uid
+    type: string
+    description: Unique identifier of the person (Person.uid)
+  - name: status
+    type: string
+    description: 'Keep only the projects with this status: in_preparation, awaiting_start, ongoing, completed or aborted. Empty keeps every status'
+    default: ""
+  - name: limit
+    type: integer
+    description: Maximum number of projects to return
+    default: 10
+  - name: username
+    type: string
+    description: Username of the signed-in person, as the preferred_username claim carries it
+    authServices:
+      - name: crisalid-keycloak
+        field: preferred_username
+statement: |
+  // >>> project access: identical in every project tool, see tests/test_project_access_block.py
+  CALL {
+    OPTIONAL MATCH (me:Person)-[:HAS_IDENTIFIER]->(id:AgentIdentifier {type: 'local'})
+    WHERE id.value IN [split($username, '@')[0], $username]
+    WITH collect(DISTINCT me) AS mes
+    CALL (mes) {
+      UNWIND mes AS me
+      MATCH (me)-[:HAS_RESPONSIBILITY]->(r:Responsibility)-[:HAS_TARGET]->(target:OrganizationUnit)
+      WHERE (r.start_date IS NULL OR r.start_date <= date())
+        AND (r.end_date IS NULL OR date() <= r.end_date)
+      MATCH (unit:OrganizationUnit)-[:PART_OF|MEMBER_OF*0..]->(target)
+      RETURN collect(DISTINCT unit) AS units
+    }
+    CALL (mes, units) {
+      UNWIND mes AS agent RETURN agent
+      UNION
+      UNWIND units AS agent RETURN agent
+      UNION
+      UNWIND units AS unit MATCH (agent:Person)-[:MEMBER_OF|EMPLOYED_AT]->(unit) RETURN agent
+    }
+    MATCH (agent)-[:HAS_CONTRIBUTION]->(:ProjectContribution)-[:HAS_TARGET]->(:Project)-[:IS_PART_OF*0..]->(root:Project)
+    WHERE NOT (root)-[:IS_PART_OF]->()
+    RETURN collect(DISTINCT root) AS privileged_projects
+  }
+  WITH privileged_projects,
+       ['awaiting_start', 'ongoing', 'completed'] AS public_project_statuses,
+       ['granted', 'ongoing', 'completed'] AS public_funding_statuses
+  // <<< project access
+  MATCH (:Person {uid: $person_uid})-[:HAS_CONTRIBUTION]->(c:ProjectContribution)-[:HAS_TARGET]->(:Project)-[:IS_PART_OF*0..]->(p:Project)
+  WHERE NOT (p)-[:IS_PART_OF]->()
+  WITH *, p IN privileged_projects AS full
+  WHERE (full OR p.status IN public_project_statuses)
+    AND ($status = '' OR p.status = $status)
+    AND (full
+           OR NOT EXISTS { (c)-[:ASSOCIATED_TO]->(:Funding) }
+           OR EXISTS { MATCH (c)-[:ASSOCIATED_TO]->(f:Funding) WHERE f.status IN public_funding_statuses })
+  WITH p, full, collect(DISTINCT c.role) AS roles
+  ORDER BY p.start_date IS NULL, p.start_date DESC, p.uid
+  WITH collect({
+         uid: p.uid,
+         acronym: p.acronym,
+         names: COLLECT { MATCH (p)-[:HAS_NAME]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value },
+         status: p.status,
+         start_date: toString(p.start_date),
+         end_date: toString(p.end_date),
+         access: CASE WHEN full THEN 'full' ELSE 'public' END,
+         roles: roles
+       }) AS projects
+  RETURN size(projects) AS total, projects[0..$limit] AS projects
+
+---
+
+kind: tool
+name: list-organization-unit-projects
+type: neo4j-cypher
+source: crisalid-neo4j
+authRequired:
+  - crisalid-keycloak
+description: |
+  List the research projects an internal structure (laboratory, team, faculty,
+  institution...) contributes to, most recent first. Projects of its members to
+  which the structure does not contribute itself are not included.
+  Returns `total`, the number of matching projects, and `projects`, at most
+  `limit` of them, each with uid, acronym, names, status, dates and access
+  and `structures`, the contributing structures with their roles.
+  Each project has an `access` value for the signed-in user: with `full`, all its
+  data is shown; with `public`, some of its data may not be shown.
+parameters:
+  - name: organization_unit_uid
+    type: string
+    description: Unique identifier of the structure (OrganizationUnit.uid)
+  - name: include_sub_structures
+    type: boolean
+    description: If true, include the projects of all the structures attached to this one, at any level
+    default: false
+  - name: status
+    type: string
+    description: 'Keep only the projects with this status: in_preparation, awaiting_start, ongoing, completed or aborted. Empty keeps every status'
+    default: ""
+  - name: limit
+    type: integer
+    description: Maximum number of projects to return
+    default: 10
+  - name: username
+    type: string
+    description: Username of the signed-in person, as the preferred_username claim carries it
+    authServices:
+      - name: crisalid-keycloak
+        field: preferred_username
+statement: |
+  // >>> project access: identical in every project tool, see tests/test_project_access_block.py
+  CALL {
+    OPTIONAL MATCH (me:Person)-[:HAS_IDENTIFIER]->(id:AgentIdentifier {type: 'local'})
+    WHERE id.value IN [split($username, '@')[0], $username]
+    WITH collect(DISTINCT me) AS mes
+    CALL (mes) {
+      UNWIND mes AS me
+      MATCH (me)-[:HAS_RESPONSIBILITY]->(r:Responsibility)-[:HAS_TARGET]->(target:OrganizationUnit)
+      WHERE (r.start_date IS NULL OR r.start_date <= date())
+        AND (r.end_date IS NULL OR date() <= r.end_date)
+      MATCH (unit:OrganizationUnit)-[:PART_OF|MEMBER_OF*0..]->(target)
+      RETURN collect(DISTINCT unit) AS units
+    }
+    CALL (mes, units) {
+      UNWIND mes AS agent RETURN agent
+      UNION
+      UNWIND units AS agent RETURN agent
+      UNION
+      UNWIND units AS unit MATCH (agent:Person)-[:MEMBER_OF|EMPLOYED_AT]->(unit) RETURN agent
+    }
+    MATCH (agent)-[:HAS_CONTRIBUTION]->(:ProjectContribution)-[:HAS_TARGET]->(:Project)-[:IS_PART_OF*0..]->(root:Project)
+    WHERE NOT (root)-[:IS_PART_OF]->()
+    RETURN collect(DISTINCT root) AS privileged_projects
+  }
+  WITH privileged_projects,
+       ['awaiting_start', 'ongoing', 'completed'] AS public_project_statuses,
+       ['granted', 'ongoing', 'completed'] AS public_funding_statuses
+  // <<< project access
+  MATCH (unit:OrganizationUnit)-[:PART_OF|MEMBER_OF*0..]->(target:OrganizationUnit {uid: $organization_unit_uid})
+  WHERE $include_sub_structures OR unit = target
+  WITH DISTINCT unit, privileged_projects, public_project_statuses, public_funding_statuses
+  MATCH (unit)-[:HAS_CONTRIBUTION]->(c:ProjectContribution)-[:HAS_TARGET]->(:Project)-[:IS_PART_OF*0..]->(p:Project)
+  WHERE NOT (p)-[:IS_PART_OF]->()
+  WITH *, p IN privileged_projects AS full
+  WHERE (full OR p.status IN public_project_statuses)
+    AND ($status = '' OR p.status = $status)
+    AND (full
+           OR NOT EXISTS { (c)-[:ASSOCIATED_TO]->(:Funding) }
+           OR EXISTS { MATCH (c)-[:ASSOCIATED_TO]->(f:Funding) WHERE f.status IN public_funding_statuses })
+  WITH p, full, unit, collect(DISTINCT c.role) AS roles
+  ORDER BY unit.uid
+  WITH p, full, collect({
+         uid: unit.uid,
+         names: CASE
+             WHEN unit:Person THEN [unit.display_name]
+             WHEN unit:OrganizationUnit THEN COLLECT { MATCH (unit)-[:HAS_LONG_LABEL|HAS_SHORT_LABEL]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value }
+             ELSE coalesce(unit.display_names, [])
+           END,
+         roles: roles
+       }) AS structures
+  ORDER BY p.start_date IS NULL, p.start_date DESC, p.uid
+  WITH collect({
+         uid: p.uid,
+         acronym: p.acronym,
+         names: COLLECT { MATCH (p)-[:HAS_NAME]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value },
+         status: p.status,
+         start_date: toString(p.start_date),
+         end_date: toString(p.end_date),
+         access: CASE WHEN full THEN 'full' ELSE 'public' END,
+         structures: structures
+       }) AS projects
+  RETURN size(projects) AS total, projects[0..$limit] AS projects
+
+---
+
+kind: tool
+name: list-projects-by-organization
+type: neo4j-cypher
+source: crisalid-neo4j
+authRequired:
+  - crisalid-keycloak
+description: |
+  List the research projects funded by an organization, or in which it is a
+  partner, from part of its name, most recent first. Covers external
+  organizations (funding agencies, foundations, universities, companies...) and
+  internal structures.
+  Returns `total`, the number of matching projects, and `projects`, at most
+  `limit` of them, each with uid, acronym, names, status, dates and access
+  and `organizations`, the matching organizations with their capacities: funder,
+  partner, application_addressee (asked for a funding) or applicant.
+  Each project has an `access` value for the signed-in user: with `full`, all its
+  data is shown; with `public`, some of its data may not be shown.
+parameters:
+  - name: organization_name
+    type: string
+    description: Part of the name of the organization (case-insensitive)
+  - name: capacity
+    type: string
+    description: funder (funders and organizations asked for a funding), partner (contributors and applicants) or any
+    default: "any"
+  - name: status
+    type: string
+    description: 'Keep only the projects with this status: in_preparation, awaiting_start, ongoing, completed or aborted. Empty keeps every status'
+    default: ""
+  - name: limit
+    type: integer
+    description: Maximum number of projects to return
+    default: 10
+  - name: username
+    type: string
+    description: Username of the signed-in person, as the preferred_username claim carries it
+    authServices:
+      - name: crisalid-keycloak
+        field: preferred_username
+statement: |
+  // >>> project access: identical in every project tool, see tests/test_project_access_block.py
+  CALL {
+    OPTIONAL MATCH (me:Person)-[:HAS_IDENTIFIER]->(id:AgentIdentifier {type: 'local'})
+    WHERE id.value IN [split($username, '@')[0], $username]
+    WITH collect(DISTINCT me) AS mes
+    CALL (mes) {
+      UNWIND mes AS me
+      MATCH (me)-[:HAS_RESPONSIBILITY]->(r:Responsibility)-[:HAS_TARGET]->(target:OrganizationUnit)
+      WHERE (r.start_date IS NULL OR r.start_date <= date())
+        AND (r.end_date IS NULL OR date() <= r.end_date)
+      MATCH (unit:OrganizationUnit)-[:PART_OF|MEMBER_OF*0..]->(target)
+      RETURN collect(DISTINCT unit) AS units
+    }
+    CALL (mes, units) {
+      UNWIND mes AS agent RETURN agent
+      UNION
+      UNWIND units AS agent RETURN agent
+      UNION
+      UNWIND units AS unit MATCH (agent:Person)-[:MEMBER_OF|EMPLOYED_AT]->(unit) RETURN agent
+    }
+    MATCH (agent)-[:HAS_CONTRIBUTION]->(:ProjectContribution)-[:HAS_TARGET]->(:Project)-[:IS_PART_OF*0..]->(root:Project)
+    WHERE NOT (root)-[:IS_PART_OF]->()
+    RETURN collect(DISTINCT root) AS privileged_projects
+  }
+  WITH privileged_projects,
+       ['awaiting_start', 'ongoing', 'completed'] AS public_project_statuses,
+       ['granted', 'ongoing', 'completed'] AS public_funding_statuses
+  // <<< project access
+  MATCH (n:Project)-[:IS_PART_OF*0..]->(p:Project)
+  WHERE NOT (p)-[:IS_PART_OF]->()
+  WITH *, p IN privileged_projects AS full
+  WHERE (full OR p.status IN public_project_statuses)
+    AND ($status = '' OR p.status = $status)
+  CALL (n, full, public_funding_statuses) {
+    MATCH (n)-[:FUNDED_BY]->(f:Funding)<-[:PROVIDES]-(organization)
+    WHERE $capacity IN ['funder', 'any']
+      AND (full OR f.status IN public_funding_statuses)
+    RETURN organization, 'funder' AS capacity
+    UNION
+    MATCH (n)<-[:HAS_TARGET]-(c:ProjectContribution)<-[:HAS_CONTRIBUTION]-(organization)
+    WHERE $capacity IN ['partner', 'any']
+      AND (full
+           OR NOT EXISTS { (c)-[:ASSOCIATED_TO]->(:Funding) }
+           OR EXISTS { MATCH (c)-[:ASSOCIATED_TO]->(f:Funding) WHERE f.status IN public_funding_statuses })
+    RETURN organization, 'partner' AS capacity
+    UNION
+    MATCH (n)-[:FUNDED_BY]->(:Funding)<-[:REQUESTS]-(:FundingApplication)<-[:IS_ADDRESSEE_OF]-(organization)
+    WHERE full AND $capacity IN ['funder', 'any']
+    RETURN organization, 'application_addressee' AS capacity
+    UNION
+    MATCH (n)-[:FUNDED_BY]->(:Funding)<-[:REQUESTS]-(:FundingApplication)<-[:IS_REQUESTER_IN]-(organization)
+    WHERE full AND $capacity IN ['partner', 'any']
+    RETURN organization, 'applicant' AS capacity
+  }
+  WITH p, full, organization, collect(DISTINCT capacity) AS capacities
+  WHERE NOT organization:Person
+  WITH p, full, organization, capacities,
+       CASE
+             WHEN organization:Person THEN [organization.display_name]
+             WHEN organization:OrganizationUnit THEN COLLECT { MATCH (organization)-[:HAS_LONG_LABEL|HAS_SHORT_LABEL]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value }
+             ELSE coalesce(organization.display_names, [])
+           END AS organization_names
+  WHERE any(name IN organization_names WHERE toLower(name) CONTAINS toLower(trim($organization_name)))
+  WITH p, full, organization, capacities, organization_names
+  ORDER BY organization.uid
+  WITH p, full, collect({
+         uid: organization.uid,
+         kind: CASE
+             WHEN organization:Person THEN 'person'
+             WHEN organization:OrganizationUnit THEN 'internal_structure'
+             ELSE 'external_organization'
+           END,
+         names: organization_names,
+         capacities: capacities
+       }) AS organizations
+  ORDER BY p.start_date IS NULL, p.start_date DESC, p.uid
+  WITH collect({
+         uid: p.uid,
+         acronym: p.acronym,
+         names: COLLECT { MATCH (p)-[:HAS_NAME]->(l:Literal) RETURN DISTINCT l.value ORDER BY l.value },
+         status: p.status,
+         start_date: toString(p.start_date),
+         end_date: toString(p.end_date),
+         access: CASE WHEN full THEN 'full' ELSE 'public' END,
+         organizations: organizations
+       }) AS projects
+  RETURN size(projects) AS total, projects[0..$limit] AS projects
+
+---
+
 # Restricted toolset: curated domain tools only, no raw Cypher access.
 # Load with: client.load_toolset("crisalid-restricted")
 kind: toolset
@@ -1422,6 +2102,12 @@ tools:
   - list-person-research-concepts
   - list-person-top-documents
   - list-document-summaries
+  - search-projects-by-name
+  - projects-by-theme
+  - get-project
+  - list-person-projects
+  - list-organization-unit-projects
+  - list-projects-by-organization
 
 ---
 
@@ -1454,6 +2140,12 @@ tools:
   - list-person-research-concepts
   - list-person-top-documents
   - list-document-summaries
+  - search-projects-by-name
+  - projects-by-theme
+  - get-project
+  - list-person-projects
+  - list-organization-unit-projects
+  - list-projects-by-organization
   - execute-cypher-readonly
 
 ---

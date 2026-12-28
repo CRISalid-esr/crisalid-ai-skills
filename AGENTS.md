@@ -27,7 +27,7 @@ MCP Toolbox tools and sample clients for the CRISalid institutional knowledge gr
 
 | Toolset | Tools |
 |---|---|
-| `crisalid-restricted` | curated tools: `get-crisalid-schema`, `get-current-person`, `search-person-by-name`, `list-person-publications`, `get-person-memberships`, concept/expertise tools… (see the `kind: toolset` documents) |
+| `crisalid-restricted` | curated tools: `get-crisalid-schema`, `get-current-person`, `search-person-by-name`, `list-person-publications`, `get-person-memberships`, concept/expertise tools, project tools… (see the `kind: toolset` documents) |
 | `crisalid-unrestricted` | above + `execute-cypher-readonly` |
 | `sorbobot` | concept/expertise tools + `search-person-by-name` + `get-current-person` + `publications-by-theme` |
 
@@ -41,7 +41,9 @@ MCP Toolbox tools and sample clients for the CRISalid institutional knowledge gr
 - Two token sources: `client_credentials` (service account, batch) or a user token exchanged for the toolbox audience (RFC 8693, done by the chat API); either way the getter is passed via `auth_token_getters` to `aload_toolset()`
 - `get-current-person` resolves the signed-in person from the *authenticated parameter* `username` (`authServices: [{name: crisalid-keycloak, field: preferred_username}]`, hidden from the LLM); the Cypher strips the domain of an eppn (`split($username, '@')[0]`, twin of `stripDomainFromEppn` in SoVisu+) and matches the `local` AgentIdentifier. In `tools.yaml` the same tool takes `username` as a plain parameter.
 
-> **Important**: `tools.yaml` and `tools-auth.yaml` must always be kept in sync. Any tool added to `tools.yaml` must also be added to `tools-auth.yaml` (with `authRequired: [crisalid-keycloak]`), and both toolset lists must be updated identically. The only allowed differences are the `authService` document, the `authRequired` lists and the `authServices` binding of `get-current-person`'s `username` (`diff mcp-toolbox/tools.yaml mcp-toolbox/tools-auth.yaml` should show nothing else).
+- The six project tools take the same authenticated `username`, which decides what the user can see (see *Projects and access control*)
+
+> **Important**: `tools.yaml` and `tools-auth.yaml` must always be kept in sync. Any tool added to `tools.yaml` must also be added to `tools-auth.yaml` (with `authRequired: [crisalid-keycloak]`), and both toolset lists must be updated identically. The only allowed differences are the `authService` document, the `authRequired` lists, the `authServices` binding of `username` in `get-current-person` and in the project tools, and the wording about it in the descriptions of `get-current-person` (`diff mcp-toolbox/tools.yaml mcp-toolbox/tools-auth.yaml` should show nothing else).
 
 ## Graph schema dump
 
@@ -69,6 +71,7 @@ uv run ruff check .
 Tests require running processes outside the IDE:
 1. Neo4j on port 7688 (Docker: `neo4j:5-community`, APOC enabled, `NEO4J_AUTH=none`)
 2. Toolbox running against `.env.test`: `set -a && source .env.test && set +a && ./toolbox --config tools.yaml`
+3. For `tests/test_project_access_tokens.py`: `uv run python -m tests.identity_provider` (port 5555), then a toolbox running against `.env.test-auth`: `./toolbox --config tools-auth.yaml --port 5001`
 Don't try to start these from the IDE — just check connectivity before running tests and ask the user to start them if they are not running.
 
 ```bash
@@ -168,6 +171,24 @@ Co-author affiliations with external research structures are found **at the Cont
 
 When an affiliation cannot be precisely matched to a specific `AuthorityOrganizationState`, it links to an `AuthorityOrganizationRoot` instead. `AuthorityOrganization` nodes carry their names **directly** in `display_names` (list of strings); states also have `HAS_NAME` → `Literal` of type `"authority_organization_state_name"`.
 
+### Projects and access control
+
+- `(part:Project:WorkPackage|Task)-[:IS_PART_OF]->(p:Project)` — a top-level project has no outgoing `IS_PART_OF`; statuses `in_preparation`, `awaiting_start`, `ongoing`, `completed`, `aborted`
+- `(p:Project)-[:HAS_NAME]->(l:Literal {type: 'project_name'})`
+- `(p:Project)-[:HAS_DESCRIPTION {type}]->(l:TextLiteral {type: 'project_description'})` — the kind (`public`, `internal`, `generated`) is on the **relationship**; the last two are confidential
+- `(agent)-[:HAS_CONTRIBUTION]->(c:ProjectContribution {role})-[:HAS_TARGET]->(p:Project)` — the agent is a `Person`, an `OrganizationUnit` or an `AuthorityOrganization`; `(c)-[:ASSOCIATED_TO]->(f:Funding)` when recorded on a funding
+- `(p:Project)-[:FUNDED_BY]->(f:Funding)<-[:PROVIDES]-(organization)`; a `monetary_amount_value` of 0 means unknown
+- `(a:FundingApplication)-[:REQUESTS]->(f:Funding)`, with `(agent)-[:IS_REQUESTER_IN]->(a)` and `(organization)-[:IS_ADDRESSEE_OF]->(a)`
+- `(p:Person)-[:HAS_RESPONSIBILITY]->(r:Responsibility {start_date, end_date})-[:HAS_TARGET]->(ou:OrganizationUnit)`, `(r)-[:HAS_POSITION]->(:ResponsibilityPosition {code, category})` — covers the target and everything below it through `PART_OF|MEMBER_OF`; dates are inclusive and optional
+
+Not everybody may see every project. Any tool that reads projects, contributions to projects or fundings must:
+
+- start with the canonical access block, between the `// >>> project access` and `// <<< project access` markers, copied unchanged from another project tool. It gives `privileged_projects`, `public_project_statuses` and `public_funding_statuses`;
+- then filter projects, contributions, fundings and descriptions on `full` (`p IN privileged_projects`), before any count, sort or score, and read applications and amounts only when `full` is true;
+- have cases in `tests/test_project_access_matrix.py` and `tests/test_project_access_tokens.py`.
+
+`tests/test_project_access_block.py` checks the block and the `username` binding without any server. To change the rule, change the block in every project tool of both files.
+
 ### Person name properties
 
 `Person` nodes carry `display_name` (canonical string) and `display_name_variants` (list). A full-text index `person_fulltext_name` covers both with the `standard-no-stop-words` analyzer — use `CALL db.index.fulltext.queryNodes('person_fulltext_name', ...)` for fuzzy name search.
@@ -220,6 +241,8 @@ Use this table to know which relationship and direction connects an `:Embeddable
 | `concept_pref_label` | `Literal` | `(c:Concept)-[:HAS_PREF_LABEL]->(l)` | `Concept` |
 | `concept_alt_label` | `Literal` | `(c:Concept)-[:HAS_ALT_LABEL]->(l)` | `Concept` |
 | `concept_definition` | `Literal` | `(c:Concept)-[:HAS_DEFINITION]->(l)` | `Concept` |
+| `project_name` | `Literal` | `(p:Project)-[:HAS_NAME]->(l)` | `Project` |
+| `project_description` | `TextLiteral` | `(p:Project)-[:HAS_DESCRIPTION {type}]->(l)` — `internal` and `generated` are confidential | `Project` |
 | `research_unit_name` | `Literal` | `(u:OrganizationUnit)-[:HAS_LONG_LABEL]->(l)` | `OrganizationUnit` |
 | `research_unit_description` | `TextLiteral` | `(u:OrganizationUnit)-[:HAS_DESCRIPTION]->(l)` | `OrganizationUnit` |
 | `organization_long_label` | `Literal` | `(o:OrganizationUnit)-[:HAS_LONG_LABEL]->(l)` | `OrganizationUnit` |

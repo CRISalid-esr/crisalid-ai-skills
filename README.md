@@ -10,11 +10,48 @@ Tools are served via [MCP Toolbox for Databases](https://github.com/googleapis/m
 
 | Toolset | Tools | Use case |
 |---|---|---|
-| `crisalid-restricted` | the curated tools: `get-crisalid-schema`, `get-current-person`, `search-person-by-name`, `list-person-publications`, `get-person-memberships`, the concept and expertise tools… | Clients needing curated domain tools |
+| `crisalid-restricted` | the curated tools: `get-crisalid-schema`, `get-current-person`, `search-person-by-name`, `list-person-publications`, `get-person-memberships`, the concept and expertise tools, the project tools… | Clients needing curated domain tools |
 | `crisalid-unrestricted` | the curated tools plus `execute-cypher-readonly` | Advanced agents with ad-hoc Cypher access |
 | `sorbobot` | the concept and expertise tools, `search-person-by-name`, `get-current-person` | The SorboBot agent |
 
 The exact tool lists are the `kind: toolset` documents at the end of `mcp-toolbox/tools.yaml`.
+
+The tools need **Neo4j 5.23 or later** (`CALL (x) { … }` subqueries).
+
+### Project tools
+
+| Tool | Answers |
+|---|---|
+| `search-projects-by-name` | projects by acronym or name |
+| `projects-by-theme` | projects by semantic similarity with a theme |
+| `get-project` | details, participants, fundings and work packages of one project |
+| `list-person-projects` | projects of a person |
+| `list-organization-unit-projects` | projects of an internal structure, optionally with its sub-structures |
+| `list-projects-by-organization` | projects by funder or partner |
+
+They are served by `crisalid-restricted` and `crisalid-unrestricted`, not by `sorbobot`. Search and list tools return one
+result, `{total, projects}`, where `total` counts the matching projects the user can see.
+
+Each tool enforces the same access rule inside its Cypher statement, from the username of the access token. The user has
+**full access** to a project, its work packages and its fundings when they:
+
+- contribute to it, or to one of its parts, whatever the role;
+- or hold a current responsibility (`HAS_RESPONSIBILITY`, any position) in an organization that covers a contributor: the
+  target of the responsibility, any structure below it (`PART_OF` or `MEMBER_OF`, at any level), or one of their members
+  or employees.
+
+Everybody else, unknown users and service accounts included, has **public access**:
+
+| | Public access | Full access |
+|---|---|---|
+| Projects | `awaiting_start`, `ongoing`, `completed` | all |
+| Fundings | `granted`, `ongoing`, `completed`, without amount, identifiers nor application | all, with amount, identifiers and application |
+| Contributions | those tied to no funding, or to a visible one | all |
+| Descriptions, returned or searched | `public` | `public`, `internal`, `generated` |
+
+Each project carries an `access` value, `full` or `public`. A project the user cannot see gives the same result as a
+project that does not exist. `execute-cypher-readonly` is not filtered: keep `crisalid-unrestricted` for highly
+privileged users.
 
 ### Run the MCP server
 
@@ -168,10 +205,11 @@ Two kinds of tokens reach the toolbox; both carry `aud: crisalid-graph-mcp` and 
 The exchanged token keeps the claims of the person (`sub`, `preferred_username`, `email`) and expires with the
 original token.
 
-#### Authenticated parameters and `get-current-person`
+#### Authenticated parameters
 
 A tool parameter bound to a token claim with `authServices` is an *authenticated parameter*: the toolbox fills it from
-the verified token and hides it from the tool manifest, so the LLM can neither see nor supply it.
+the verified token, whatever the caller sends. The toolbox SDKs hide it from the tool inputs, so the LLM does not see it.
+Other MCP clients still find it in `tools/list`, marked by `toolbox/authParam` in `_meta`; a value they send is ignored.
 
 ```yaml
 parameters:
@@ -185,8 +223,11 @@ authRequired:
   - crisalid-keycloak
 ```
 
-`get-current-person` (toolsets `crisalid-restricted`, `crisalid-unrestricted` and `sorbobot`) is the only tool that
-uses one. It takes no LLM-visible input and returns the signed-in person in the shape of a `search-person-by-name`
+`get-current-person` and the [project tools](#project-tools) use one. For the project tools it decides what the user can
+see, so a missing `authServices` binding would let the LLM choose the user: `tests/test_project_access_block.py` checks it.
+
+`get-current-person` (toolsets `crisalid-restricted`, `crisalid-unrestricted` and `sorbobot`) takes no LLM-visible input
+and returns the signed-in person in the shape of a `search-person-by-name`
 candidate (`uid`, `display_name`, `external`, `identifiers`, `laboratories`), or an empty list when nobody matches. The
 person is resolved through the `local` agent identifier:
 
@@ -202,8 +243,13 @@ When `preferred_username` is an eppn (`login@domain`), the domain is dropped bef
 first for "me / my …" questions and pass the returned `uid` to the other person tools, which keep their explicit
 `person_uid` parameter.
 
-In `tools.yaml` (no authentication, local development and tests), `username` is an ordinary parameter supplied by the
-caller; the statement is the same.
+This rule assumes that **only people of the institution can sign in to the Keycloak realm**. If the realm were opened to
+other institutions, `login@other-domain` would be taken for the local `login`, and get their access to projects: the
+domain would have to be checked first, in `get-current-person` and in the access block of the project tools.
+
+In `tools.yaml`, `username` is an ordinary parameter supplied by the caller; the statement is the same. The caller
+therefore chooses who they are, and can read any project data: `tools.yaml` is for local development and tests only,
+never for a server that others can reach. The Docker image runs `tools-auth.yaml`.
 
 #### Keycloak configuration (realm `crisalid-inst`)
 
@@ -287,13 +333,30 @@ npx @toolbox-sdk/server --config tools.yaml
 # or: ./toolbox --config tools.yaml  (if using the downloaded binary)
 ```
 
-**3. Run the test suite**
+**3. Start the identity provider and the authenticated toolbox**
+
+The token tests (`tests/test_project_access_tokens.py`) call a second toolbox, running `tools-auth.yaml` on port 5001.
+It trusts a small local identity provider, whose keys are generated at startup. Start the identity provider first, and
+restart the toolbox whenever it restarts.
+
+```bash
+uv run python -m tests.identity_provider      # http://127.0.0.1:5555, from the repository root
+```
+
+```bash
+cd mcp-toolbox
+set -a && source .env.test-auth && set +a
+./toolbox --config tools-auth.yaml --port 5001
+```
+
+**4. Run the test suite**
 
 ```bash
 uv run pytest tests/ -v
 ```
 
 The test session automatically wipes and reloads fixture data (`tests/fixtures/graph.cypher`) into the test Neo4j instance on each run.
+`TOOLBOX_URL` and `AUTH_TOOLBOX_URL` override the addresses of the two toolboxes.
 
 ### Lint
 

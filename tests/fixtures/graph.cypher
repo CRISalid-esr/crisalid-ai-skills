@@ -462,3 +462,189 @@ CREATE (:Contribution {uid: 'dedup-contrib-4', roles: ['http://id.loc.gov/vocabu
 MATCH (d:Document {uid: 'dedup-doc-3'}), (c:Contribution {uid: 'dedup-contrib-4'}) MERGE (d)-[:HAS_CONTRIBUTION]->(c);
 MATCH (p:Person {uid: 'dedup-person'}), (c:Contribution {uid: 'dedup-contrib-4'}) MERGE (p)-[:HAS_CONTRIBUTION]->(c);
 MATCH (d:Document {uid: 'dedup-doc-3'}), (t:Concept {uid: 'https://openalex.org/T99001'}) MERGE (d)-[:HAS_TOPIC {score: 0.6, source: 'crisalid'}]->(t);
+
+// ---------------------------------------------------------------------------
+// Projects and access control (see tests/project_access.py for the expected access of each user)
+//
+// Every value that public access must hide holds a marker "mk-<project>", in names, texts,
+// identifiers and uids. Amounts, which are numbers, are listed in tests/project_access.py.
+// ---------------------------------------------------------------------------
+
+// --- Structures: pa-team PART_OF pa-unit MEMBER_OF pa-inst, two other units, a second institution ---
+UNWIND [
+  {uid: 'pa-inst', name: 'Paint Institution', type: 'institution'},
+  {uid: 'pa-inst-2', name: 'Paint Second Institution', type: 'institution'}
+] AS row
+CREATE (o:OrganizationUnit:Institution {uid: row.uid, generic_type: row.type, external: false})
+CREATE (o)-[:HAS_LONG_LABEL]->(:Literal {value: row.name, language: 'en', type: 'organization_long_label'});
+UNWIND [
+  {uid: 'pa-unit', name: 'Paint Chemistry Unit', acronym: 'PACU'},
+  {uid: 'pa-unit-sibling', name: 'Paint Sibling Unit', acronym: 'PASU'},
+  {uid: 'pa-unit-joint', name: 'Paint Joint Unit', acronym: 'PAJU'},
+  {uid: 'pa-unit-grant', name: 'Paint Grant Unit', acronym: 'PAGU'},
+  {uid: 'pa-unit-refused', name: 'mk-main refused structure', acronym: 'mk-main-refused'}
+] AS row
+CREATE (o:OrganizationUnit:Unit:ResearchUnit {uid: row.uid, generic_type: 'unit', external: false})
+CREATE (o)-[:HAS_LONG_LABEL]->(:Literal {value: row.name, language: 'en', type: 'organization_long_label'})
+CREATE (o)-[:HAS_SHORT_LABEL]->(:Literal {value: row.acronym, language: 'ul', type: 'organization_short_label'});
+CREATE (o:OrganizationUnit:Team {uid: 'pa-team', generic_type: 'team', external: false})
+CREATE (o)-[:HAS_LONG_LABEL]->(:Literal {value: 'Paint Pigments Team', language: 'en', type: 'organization_long_label'});
+MATCH (team:Team {uid: 'pa-team'}), (unit:Unit {uid: 'pa-unit'}), (sibling:Unit {uid: 'pa-unit-sibling'}),
+      (joint:Unit {uid: 'pa-unit-joint'}), (inst:Institution {uid: 'pa-inst'}), (inst2:Institution {uid: 'pa-inst-2'})
+CREATE (team)-[:PART_OF]->(unit)
+CREATE (unit)-[:MEMBER_OF {position: 'main_supervision'}]->(inst)
+CREATE (sibling)-[:MEMBER_OF {position: 'main_supervision'}]->(inst)
+CREATE (joint)-[:MEMBER_OF {position: 'main_supervision'}]->(inst)
+CREATE (joint)-[:MEMBER_OF {position: 'associated_supervision'}]->(inst2);
+
+// --- External organizations ---
+UNWIND [
+  {uid: 'pa-funder', name: 'Paext Funding Agency'},
+  {uid: 'pa-partner', name: 'Paext Partner University'},
+  {uid: 'mk-main-refused-funder', name: 'mk-main refused funder'},
+  {uid: 'mk-main-addressee', name: 'mk-main addressee'},
+  {uid: 'mk-main-applicant', name: 'mk-main applicant'}
+] AS row
+CREATE (:AuthorityOrganization:AuthorityOrganizationState {uid: row.uid, display_names: [row.name]});
+
+// --- Users: one per kind, the login is the uid ---
+UNWIND ['pa-participant', 'pa-wp-contributor', 'pa-task-contributor', 'pa-two-roles', 'pa-member', 'pa-employee',
+        'pa-outsider', 'pa-unit-director', 'pa-team-leader', 'pa-inst-admin', 'pa-inst2-admin', 'pa-past', 'pa-future',
+        'pa-last-day', 'pa-undated', 'pa-moved', 'pa-participant-director'] AS login
+CREATE (p:Person {uid: login, display_name: 'User ' + login, display_name_variants: [], external: false})
+CREATE (p)-[:HAS_IDENTIFIER]->(:AgentIdentifier {type: 'local', value: login});
+CREATE (:Person {uid: 'pa-colleague', display_name: 'User pa-colleague', display_name_variants: [], external: false});
+CREATE (:Person {uid: 'mk-main-person', display_name: 'mk-main refused person', display_name_variants: [], external: false});
+MATCH (p:Person {uid: 'pa-member'}), (o:OrganizationUnit {uid: 'pa-unit'}) CREATE (p)-[:MEMBER_OF]->(o);
+MATCH (p:Person {uid: 'pa-employee'}), (o:OrganizationUnit {uid: 'pa-inst'}) CREATE (p)-[:EMPLOYED_AT]->(o);
+
+// --- Responsibilities ---
+UNWIND [
+  {code: 'D30', category: 'organizational'},
+  {code: 'R00', category: 'organizational'},
+  {code: 'FUNC_ADMIN', category: 'access_control'}
+] AS row
+CREATE (:ResponsibilityPosition {code: row.code, generic_code: row.code, category: row.category});
+UNWIND [
+  {person: 'pa-unit-director', target: 'pa-unit', code: 'D30', start: date() - duration('P1Y'), end: date() + duration('P1Y')},
+  {person: 'pa-team-leader', target: 'pa-team', code: 'R00', start: date() - duration('P1Y'), end: null},
+  {person: 'pa-inst-admin', target: 'pa-inst', code: 'FUNC_ADMIN', start: date(), end: null},
+  {person: 'pa-inst2-admin', target: 'pa-inst-2', code: 'FUNC_ADMIN', start: null, end: date() + duration('P1Y')},
+  {person: 'pa-past', target: 'pa-unit', code: 'D30', start: date() - duration('P1Y'), end: date() - duration('P1D')},
+  {person: 'pa-future', target: 'pa-unit', code: 'D30', start: date() + duration('P1D'), end: null},
+  {person: 'pa-last-day', target: 'pa-unit', code: 'D30', start: date() - duration('P1Y'), end: date()},
+  {person: 'pa-undated', target: 'pa-unit', code: 'D30', start: null, end: null},
+  {person: 'pa-moved', target: 'pa-unit', code: 'D30', start: date() - duration('P2Y'), end: date() - duration('P1Y')},
+  {person: 'pa-moved', target: 'pa-unit-sibling', code: 'D30', start: date() - duration('P1Y'), end: null},
+  {person: 'pa-participant-director', target: 'pa-unit-joint', code: 'D30', start: date() - duration('P1Y'), end: null}
+] AS row
+MATCH (p:Person {uid: row.person}), (o:OrganizationUnit {uid: row.target}), (position:ResponsibilityPosition {code: row.code})
+CREATE (p)-[:HAS_RESPONSIBILITY]->(r:Involvement:Responsibility {
+  uid: 'resp-' + row.person + '-' + row.target, source: 'cli', start_date: row.start, end_date: row.end})
+CREATE (r)-[:HAS_TARGET]->(o)
+CREATE (r)-[:HAS_POSITION]->(position);
+
+// --- Projects, one per status and one without, pa-main has a work package, itself with a task ---
+UNWIND [
+  {uid: 'pa-main', acronym: 'PAMAIN', name: 'Colour stability of paint', status: 'ongoing', start: date('2024-01-01')},
+  {uid: 'pa-awaiting', acronym: 'PASHARED', name: 'Paint drying after Pamain', status: 'awaiting_start', start: date('2030-01-01')},
+  {uid: 'pa-completed', acronym: 'PASHARED', name: 'Pigments of the past', status: 'completed', start: date('2015-01-01')},
+  {uid: 'pa-member-only', acronym: 'ZPAMAIN', name: 'Paint made by a single member', status: 'ongoing', start: date('2023-01-01')},
+  {uid: 'mk-prep', acronym: 'mk-prep-acronym', name: 'mk-prep paint project', status: 'in_preparation', start: null},
+  {uid: 'mk-aborted', acronym: 'mk-aborted-acronym', name: 'mk-aborted paint project', status: 'aborted', start: null},
+  {uid: 'mk-nostatus', acronym: 'mk-nostatus-acronym', name: 'mk-nostatus paint project', status: null, start: null},
+  {uid: 'mk-employee', acronym: 'mk-employee-acronym', name: 'mk-employee paint project', status: 'in_preparation', start: null},
+  {uid: 'mk-team', acronym: 'mk-team-acronym', name: 'mk-team paint project', status: 'in_preparation', start: null},
+  {uid: 'mk-sibling', acronym: 'mk-sibling-acronym', name: 'mk-sibling paint project', status: 'aborted', start: null}
+] AS row
+CREATE (p:Project {uid: row.uid, acronym: row.acronym, status: row.status, start_date: row.start, end_date: row.start + duration('P3Y')})
+CREATE (p)-[:HAS_NAME]->(:Literal:Embeddable {value: row.name, language: 'ul', type: 'project_name', embedding_status: 'pending'})
+CREATE (p)-[:HAS_IDENTIFIER]->(:ProjectIdentifier {type: 'oscar', value: row.uid});
+MATCH (p:Project {uid: 'pa-main'})
+CREATE (wp:Project:WorkPackage {uid: 'pa-main-wp', code: 'WP1', acronym: 'PASHARED-WP', status: 'ongoing'})-[:IS_PART_OF]->(p)
+CREATE (wp)-[:HAS_NAME]->(:Literal:Embeddable {value: 'Ageing chamber', language: 'ul', type: 'project_name', embedding_status: 'pending'})
+CREATE (t:Project:Task {uid: 'pa-main-task', code: 'T1'})-[:IS_PART_OF]->(wp)
+CREATE (t)-[:HAS_NAME]->(:Literal:Embeddable {value: 'Humidity cycles', language: 'ul', type: 'project_name', embedding_status: 'pending'});
+
+UNWIND [
+  {project: 'pa-main', kind: 'public', value: 'Public summary of the paint project'},
+  {project: 'pa-main', kind: 'internal', value: 'mk-main internal description'},
+  {project: 'pa-main', kind: 'generated', value: 'mk-main generated description'},
+  {project: 'pa-main-wp', kind: 'public', value: 'Public summary of the work package'},
+  {project: 'pa-main-wp', kind: 'internal', value: 'mk-main internal description of the work package'}
+] AS row
+MATCH (p:Project {uid: row.project})
+CREATE (p)-[:HAS_DESCRIPTION {type: row.kind}]->(:TextLiteral:Embeddable {
+  key: row.value, value: row.value, language: 'en', type: 'project_description', embedding_status: 'pending'});
+
+// --- Fundings and applications ---
+UNWIND [
+  {uid: 'pa-funding-ongoing', project: 'pa-main', status: 'ongoing', amount: 111111.5, mark: 'mk-main'},
+  {uid: 'mk-main-funding-refused', project: 'pa-main', status: 'not_granted', amount: 222222.5, mark: 'mk-main'},
+  {uid: 'mk-main-funding-nostatus', project: 'pa-main', status: null, amount: 333333.5, mark: 'mk-main'},
+  {uid: 'mk-main-funding-requested', project: 'pa-main', status: 'requested', amount: 555555.5, mark: 'mk-main'},
+  {uid: 'mk-main-funding-planned', project: 'pa-main', status: 'planned', amount: 555555.5, mark: 'mk-main'},
+  {uid: 'mk-main-funding-terminated', project: 'pa-main', status: 'terminated', amount: 555555.5, mark: 'mk-main'},
+  {uid: 'pa-funding-wp', project: 'pa-main-wp', status: 'granted', amount: 0.0, mark: 'mk-main'},
+  {uid: 'mk-prep-funding', project: 'mk-prep', status: 'requested', amount: 444444.5, mark: 'mk-prep'}
+] AS row
+MATCH (p:Project {uid: row.project})
+CREATE (p)-[:FUNDED_BY]->(f:Funding {uid: row.uid, status: row.status, start_date: date('2024-01-01'), end_date: date('2026-12-31'),
+  monetary_amount_value: row.amount, monetary_amount_currency: 'EUR'})
+CREATE (f)-[:HAS_IDENTIFIER]->(:FundingIdentifier {type: 'oscar', value: row.uid})
+CREATE (f)-[:HAS_IDENTIFIER]->(:FundingIdentifier {type: 'local', value: row.mark + '-local-' + row.uid})
+CREATE (:FundingApplication {uid: row.mark + '-application-' + row.uid, status: 'submitted'})-[:REQUESTS]->(f);
+UNWIND [
+  {organization: 'pa-funder', funding: 'pa-funding-ongoing'},
+  {organization: 'pa-funder', funding: 'pa-funding-wp'},
+  {organization: 'mk-main-refused-funder', funding: 'mk-main-funding-refused'}
+] AS row
+MATCH (o:AuthorityOrganization {uid: row.organization}), (f:Funding {uid: row.funding})
+CREATE (o)-[:PROVIDES {position: 'funder'}]->(f);
+MATCH (:Funding {uid: 'pa-funding-ongoing'})<-[:REQUESTS]-(a:FundingApplication),
+      (addressee:AuthorityOrganization {uid: 'mk-main-addressee'}), (applicant:AuthorityOrganization {uid: 'mk-main-applicant'})
+CREATE (addressee)-[:IS_ADDRESSEE_OF {position: 'funder'}]->(a)
+CREATE (applicant)-[:IS_REQUESTER_IN {position: 'coordinator'}]->(a);
+MATCH (:Funding {uid: 'mk-prep-funding'})<-[:REQUESTS]-(a:FundingApplication),
+      (addressee:AuthorityOrganization {uid: 'pa-funder'}), (applicant:Person {uid: 'pa-outsider'})
+CREATE (addressee)-[:IS_ADDRESSEE_OF {position: 'funder'}]->(a)
+CREATE (applicant)-[:IS_REQUESTER_IN {position: 'principal_investigator'}]->(a);
+
+// --- Contributions ---
+UNWIND [
+  {agent: 'pa-unit', project: 'pa-main', role: 'host_structure', funding: 'pa-funding-ongoing'},
+  {agent: 'pa-unit', project: 'pa-main', role: 'managing_structure', funding: null},
+  {agent: 'pa-unit-grant', project: 'pa-main', role: 'beneficiary', funding: 'pa-funding-ongoing'},
+  {agent: 'pa-unit-refused', project: 'pa-main', role: 'beneficiary', funding: 'mk-main-funding-refused'},
+  {agent: 'mk-main-person', project: 'pa-main', role: 'project_member', funding: 'mk-main-funding-refused'},
+  {agent: 'pa-partner', project: 'pa-main', role: 'associated_partner', funding: 'pa-funding-ongoing'},
+  {agent: 'pa-two-roles', project: 'pa-main', role: 'principal_investigator', funding: null},
+  {agent: 'pa-two-roles', project: 'pa-main-wp', role: 'project_manager', funding: null},
+  {agent: 'pa-wp-contributor', project: 'pa-main-wp', role: 'project_member', funding: null},
+  {agent: 'pa-task-contributor', project: 'pa-main-task', role: 'project_member', funding: null},
+  {agent: 'pa-unit-sibling', project: 'pa-awaiting', role: 'host_structure', funding: null},
+  {agent: 'pa-team', project: 'pa-completed', role: 'host_structure', funding: null},
+  {agent: 'pa-member', project: 'pa-member-only', role: 'project_member', funding: null},
+  {agent: 'pa-unit', project: 'mk-prep', role: 'host_structure', funding: 'mk-prep-funding'},
+  {agent: 'pa-participant', project: 'mk-aborted', role: 'principal_investigator', funding: null},
+  {agent: 'pa-unit-joint', project: 'mk-nostatus', role: 'host_structure', funding: null},
+  {agent: 'pa-employee', project: 'mk-employee', role: 'principal_investigator', funding: null},
+  {agent: 'pa-team', project: 'mk-team', role: 'host_structure', funding: null},
+  {agent: 'pa-unit-sibling', project: 'mk-sibling', role: 'host_structure', funding: null},
+  {agent: 'pa-participant-director', project: 'mk-sibling', role: 'project_member', funding: null},
+  {agent: 'pa-colleague', project: 'mk-sibling', role: 'project_member', funding: null},
+  {agent: 'pa-colleague', project: 'mk-nostatus', role: 'project_member', funding: null}
+] AS row
+MATCH (agent:Person|OrganizationUnit|AuthorityOrganization {uid: row.agent}), (p:Project {uid: row.project})
+OPTIONAL MATCH (f:Funding {uid: row.funding})
+CREATE (agent)-[:HAS_CONTRIBUTION]->(c:Contribution:ProjectContribution {
+  uid: 'contribution-' + row.agent + '-' + row.project + '-' + row.role, role: row.role})
+CREATE (c)-[:HAS_TARGET]->(p)
+FOREACH (_ IN CASE WHEN f IS NULL THEN [] ELSE [1] END | CREATE (c)-[:ASSOCIATED_TO]->(f));
+
+// --- Publication titles closer to a theme than any project (dimension 18) ---
+// Slightly opposed to dimensions 0 to 2, used by the publication search tests, so as not to tie with their documents
+UNWIND range(1, 150) AS i
+CREATE (d:Document {uid: 'crowd-doc-' + i})
+CREATE (d)-[:HAS_TITLE]->(:Literal:Embeddable {value: 'Crowding publication ' + i, language: 'en', type: 'document_title',
+  embedding_status: 'success', embedding_model: 'bge-m3', embedding: [n IN range(0, 1023) | CASE WHEN n = 18 THEN 1.0 WHEN n <= 2 THEN -0.1 ELSE 0.0 END]});
