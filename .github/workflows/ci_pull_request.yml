@@ -43,6 +43,18 @@ jobs:
           npx --yes @toolbox-sdk/server --config tools.yaml &
           timeout 30 bash -c 'until nc -z localhost 5000; do sleep 1; done'
 
+      - name: Start the test identity provider
+        run: |
+          uv run python -m tests.identity_provider &
+          timeout 30 bash -c 'until nc -z localhost 5555; do sleep 1; done'
+
+      - name: Start MCP Toolbox server with authentication
+        working-directory: mcp-toolbox
+        run: |
+          set -a && source .env.test-auth && set +a
+          npx --yes @toolbox-sdk/server --config tools-auth.yaml --port 5001 &
+          timeout 30 bash -c 'until nc -z localhost 5001; do sleep 1; done'
+
       - name: Run tests
         run: uv run pytest tests/ -v
 

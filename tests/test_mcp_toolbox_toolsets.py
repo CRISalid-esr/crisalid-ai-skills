@@ -16,6 +16,16 @@ _CONCEPT_TOOLS = {
     "list-document-summaries",
 }
 
+# Project tools enforce the access rule: never served by SorboBot's toolset.
+_PROJECT_TOOLS = {
+    "search-projects-by-name",
+    "projects-by-theme",
+    "get-project",
+    "list-person-projects",
+    "list-organization-unit-projects",
+    "list-projects-by-organization",
+}
+
 _CURATED_TOOLS = {
     "get-crisalid-schema",
     "list-person-publications",
@@ -30,7 +40,7 @@ _CURATED_TOOLS = {
     "search-organization-unit-by-name",
     "get-organization-unit-members",
     "publications-by-theme",
-} | _CONCEPT_TOOLS
+} | _CONCEPT_TOOLS | _PROJECT_TOOLS
 
 
 @pytest.mark.asyncio
